@@ -180,3 +180,179 @@ private func fetchTMDBData(_ address: URL?) async throws -> Data {
     try checkTMDBResponse(response)
     return data
 }
+
+// MARK: - Search by filters
+
+let tmdbPathDiscoverMovies = "/3/discover/movie"
+let tmdbPathSearchPeople = "/3/search/person"
+let tmdbPathSearchKeywords = "/3/search/keyword"
+
+/// Returned by `decodeFirstTMDBId` when TMDB found nothing.
+let noTMDBId = 0
+
+let tmdbParameterWithPeople = "with_people"
+let tmdbParameterWithKeywords = "with_keywords"
+let tmdbParameterReleasedFrom = "primary_release_date.gte"
+let tmdbParameterReleasedUntil = "primary_release_date.lte"
+
+/// In `/discover/movie` "|" means any of the values and "," means all of them.
+let tmdbAnyOfSeparator = "|"
+let tmdbAllOfSeparator = ","
+
+private let firstDayOfYear = "-01-01"
+private let lastDayOfYear = "-12-31"
+
+/// A TMDB request without the API key, so tests can check it without the network.
+nonisolated struct TMDBRequest: Equatable {
+    let path: String
+    let parameters: [URLQueryItem]
+}
+
+/// Any function that sends a TMDB request and returns the JSON.
+/// `@MainActor` makes it safe to call from many tasks at once.
+typealias TMDBFetch = @MainActor (_ request: TMDBRequest) async throws -> Data
+
+/// A page of found people or keywords. Only their ids are needed.
+nonisolated struct TMDBIdPage: Decodable {
+    let results: [TMDBIdResult]
+}
+
+nonisolated struct TMDBIdResult: Decodable {
+    let id: Int
+}
+
+/// Has the type `TMDBFetch`.
+func fetchTMDBRequest(_ request: TMDBRequest) async throws -> Data {
+    let apiKey = try requireTMDBAPIKey()
+    let address = tmdbURL(path: request.path, parameters: request.parameters, apiKey: apiKey)
+    return try await fetchTMDBData(address)
+}
+
+/// Has the type `FilteredMovieSearch`.
+func searchTMDBMoviesByFilters(_ filters: MovieFilters) async throws -> [Movie] {
+    return try await searchMoviesByFilters(filters, fetch: fetchTMDBRequest)
+}
+
+/// With a title: `/search/movie`, then only the movies with the genres and years.
+/// Without a title: names of people and keywords become TMDB ids, all looked up at once,
+/// then one `/discover/movie` request. An unknown person or no filter left finds nothing,
+/// because `/discover/movie` without filters returns the popular movies.
+func searchMoviesByFilters(_ filters: MovieFilters, fetch: @escaping TMDBFetch) async throws
+    -> [Movie]
+{
+    if !filters.title.isEmpty {
+        return try await searchMoviesByTitle(filters, fetch: fetch)
+    }
+    async let personLookup = findTMDBIds(filters.people, path: tmdbPathSearchPeople, fetch: fetch)
+    async let keywordLookup = findTMDBIds(
+        filters.keywords, path: tmdbPathSearchKeywords, fetch: fetch)
+    let personIds = try await personLookup
+    let keywordIds = knownTMDBIds(try await keywordLookup)
+    if personIds.contains(noTMDBId) {
+        return []
+    }
+    let hasYears = filters.fromYear != noYear || filters.toYear != noYear
+    let hasIds = !personIds.isEmpty || !keywordIds.isEmpty
+    if filters.genreIds.isEmpty && !hasYears && !hasIds {
+        return []
+    }
+    let request = tmdbDiscoverRequest(filters, personIds: personIds, keywordIds: keywordIds)
+    let data = try await fetch(request)
+    return try decodeTMDBMovies(data)
+}
+
+/// `/discover/movie`: any of the genres and keywords, every person, whole years.
+func tmdbDiscoverRequest(_ filters: MovieFilters, personIds: [Int], keywordIds: [Int])
+    -> TMDBRequest
+{
+    var parameters: [URLQueryItem] = []
+    if !filters.genreIds.isEmpty {
+        let genres = joinedIds(filters.genreIds, separator: tmdbAnyOfSeparator)
+        parameters.append(URLQueryItem(name: tmdbParameterWithGenres, value: genres))
+    }
+    if filters.fromYear != noYear {
+        let fromDate = String(filters.fromYear) + firstDayOfYear
+        parameters.append(URLQueryItem(name: tmdbParameterReleasedFrom, value: fromDate))
+    }
+    if filters.toYear != noYear {
+        let untilDate = String(filters.toYear) + lastDayOfYear
+        parameters.append(URLQueryItem(name: tmdbParameterReleasedUntil, value: untilDate))
+    }
+    if !personIds.isEmpty {
+        let people = joinedIds(personIds, separator: tmdbAllOfSeparator)
+        parameters.append(URLQueryItem(name: tmdbParameterWithPeople, value: people))
+    }
+    if !keywordIds.isEmpty {
+        let keywords = joinedIds(keywordIds, separator: tmdbAnyOfSeparator)
+        parameters.append(URLQueryItem(name: tmdbParameterWithKeywords, value: keywords))
+    }
+    return TMDBRequest(path: tmdbPathDiscoverMovies, parameters: parameters)
+}
+
+/// Searches a person, a keyword or a movie title by name.
+func tmdbNameSearchRequest(path: String, name: String) -> TMDBRequest {
+    let queryParameter = URLQueryItem(name: tmdbParameterQuery, value: name)
+    return TMDBRequest(path: path, parameters: [queryParameter])
+}
+
+/// TMDB sorts the results by how well they match, so the first one is the best.
+func decodeFirstTMDBId(_ data: Data) throws -> Int {
+    let idPage = try makeTMDBDecoder().decode(TMDBIdPage.self, from: data)
+    return idPage.results.first?.id ?? noTMDBId
+}
+
+private func searchMoviesByTitle(_ filters: MovieFilters, fetch: TMDBFetch) async throws
+    -> [Movie]
+{
+    let request = tmdbNameSearchRequest(path: tmdbSearchPath, name: filters.title)
+    let data = try await fetch(request)
+    let foundMovies = try decodeTMDBMovies(data)
+    return moviesMatchingFilters(foundMovies, filters)
+}
+
+/// Looks up every name at once, in a task group. The ids keep the order of the names,
+/// with `noTMDBId` for a name TMDB does not know.
+private func findTMDBIds(
+    _ names: [String], path: String, fetch: @escaping TMDBFetch
+) async throws -> [Int] {
+    let answers = try await withThrowingTaskGroup(
+        of: (Int, Data).self, returning: [Int: Data].self
+    ) { group in
+        for position in 0..<names.count {
+            let request = tmdbNameSearchRequest(path: path, name: names[position])
+            group.addTask {
+                return (position, try await fetch(request))
+            }
+        }
+        var answersByPosition: [Int: Data] = [:]
+        for try await (position, data) in group {
+            answersByPosition[position] = data
+        }
+        return answersByPosition
+    }
+    var ids: [Int] = []
+    for position in 0..<names.count {
+        let data = answers[position] ?? Data()
+        ids.append(try decodeFirstTMDBId(data))
+    }
+    return ids
+}
+
+private func knownTMDBIds(_ ids: [Int]) -> [Int] {
+    var knownIds: [Int] = []
+    for id in ids {
+        if id != noTMDBId {
+            knownIds.append(id)
+        }
+    }
+    return knownIds
+}
+
+/// [28, 35] -> "28|35"
+private func joinedIds(_ ids: [Int], separator: String) -> String {
+    var idTexts: [String] = []
+    for id in ids {
+        idTexts.append(String(id))
+    }
+    return idTexts.joined(separator: separator)
+}

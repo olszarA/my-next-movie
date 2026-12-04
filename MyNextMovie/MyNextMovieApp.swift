@@ -108,7 +108,16 @@ private struct AppTabs: View {
 
     private var search: some View {
         let viewModel = SearchViewModel(searchMovies: searchTMDBMovies)
-        return SearchView(viewModel: viewModel, loadDetails: loadDetails)
+        let wishViewModel = WishSearchViewModel(
+            parseWish: parseWishWithAI,
+            searchByFilters: searchTMDBMoviesByFilters,
+            searchByText: searchTMDBMovies
+        )
+        return SearchView(
+            viewModel: viewModel,
+            wishViewModel: wishViewModel,
+            loadDetails: loadDetails
+        )
     }
 
     /// Movies saved and removed here that the account does not know about yet.
