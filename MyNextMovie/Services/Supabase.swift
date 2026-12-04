@@ -52,6 +52,43 @@ nonisolated struct CloudSavedMovie: Codable, Equatable {
     }
 }
 
+// MARK: - AI search
+
+/// The Edge Function in `supabase/functions/movie-filters`. It keeps the OpenRouter key,
+/// answers only signed-in users and at most 50 times a day per account.
+let supabaseFunctionMovieFilters = "movie-filters"
+
+nonisolated struct MovieWishRequest: Encodable {
+    let wish: String
+}
+
+/// The function answers an error with `{"message": "..."}`.
+nonisolated struct FunctionErrorAnswer: Decodable {
+    let message: String
+}
+
+/// Has the type `MovieWishParser`.
+func parseWishWithAI(_ wish: String) async throws -> MovieFilters {
+    let client = try requireSupabaseClient()
+    let options = FunctionInvokeOptions(body: MovieWishRequest(wish: wish))
+    do {
+        return try await client.functions.invoke(supabaseFunctionMovieFilters, options: options)
+    } catch FunctionsError.httpError(let status, let data) {
+        throw SupabaseError(message: functionErrorMessage(statusCode: status, data: data))
+    }
+}
+
+/// The message of the function, e.g. about the daily limit,
+/// or the HTTP status when the answer has no message.
+func functionErrorMessage(statusCode: Int, data: Data) -> String {
+    let answer = try? JSONDecoder().decode(FunctionErrorAnswer.self, from: data)
+    let message = answer?.message ?? ""
+    if message.isEmpty {
+        return "The AI search answered with HTTP status \(statusCode)."
+    }
+    return message
+}
+
 // MARK: - Client
 
 /// One client for the whole app, created by the first request.
